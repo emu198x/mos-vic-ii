@@ -4,12 +4,8 @@
 //! per-cycle BA state and memory accesses through a recording `VicMemory`, and
 //! compares them against the canonical schedule in `emu198x_mos_vic_ii::oracle`.
 //!
-//! - **Live tests** lock the timing facts the engine already gets right (the
-//!   Seam 1 BA audit, re-proved here through the oracle).
-//! - **`#[ignore]`d tests** carry the *target* behaviour for the rewrite: they
-//!   assert the per-cycle fetch distribution the VC/VCBASE/RC streaming must
-//!   produce, and currently fail because the engine batches its fetches. They
-//!   flip green at Increment 3.
+//! Every test here runs. The file once also held `#[ignore]`d tests carrying
+//! target behaviour for the rewrite; none remain.
 //!
 //! Plan: `docs/plans/2026-06-30-c64-vic-ii-vc-vcbase-rc-rewrite.md`.
 
