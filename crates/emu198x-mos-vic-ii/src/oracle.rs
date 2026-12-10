@@ -13,9 +13,11 @@
 //!   `emulators/c64/vice-3.10/src/viciisc/vicii-chip-model.c:111-403`. The
 //!   canonical per-phase (Phi1/Phi2) schedules that VirtualC64, Frodo and
 //!   Hoxs64 all validate against.
-//! - **Repo reference distillation** —
-//!   `reference/by-topic/vic-ii/vic-ii-reference.md:436-540` (badline cycle
-//!   effect + the cycle-by-cycle PAL table). Agrees with VICE.
+//! - **Published VIC-II documents** — Christian Bauer, "The MOS 6567/6569 Video
+//!   Controller (VIC-II) and its application in the Commodore 64" (1996), and
+//!   the MOS 6567 VIC-II Preliminary Datasheet (MOS Technology / Commodore
+//!   Semiconductor Group, drawing 318014), for the badline cycle effect and
+//!   the cycle-by-cycle PAL table. Agrees with VICE.
 //!
 //! # Cycle numbering
 //!
