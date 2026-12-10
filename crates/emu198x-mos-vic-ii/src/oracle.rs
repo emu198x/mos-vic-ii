@@ -10,7 +10,7 @@
 //! # Sources
 //!
 //! - **VICE `cycle_tab_pal[]` / `cycle_tab_ntsc[]`** —
-//!   `emulators/c64/vice-3.10/src/viciisc/vicii-chip-model.c:111-403`. The
+//!   VICE 3.10, `src/viciisc/vicii-chip-model.c:111-403`. The
 //!   canonical per-phase (Phi1/Phi2) schedules that VirtualC64, Frodo and
 //!   Hoxs64 all validate against.
 //! - **Repo reference distillation** —
