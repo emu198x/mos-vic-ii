@@ -715,6 +715,12 @@ pub struct Vic {
     /// Light-pen input level: `true` while held low.
     lp_line_low: bool,
     last_bus_data: u8,
+    /// The byte the Phi1 half of the last cycle fetched. See
+    /// [`Vic::fetch_phi1`].
+    phi1_data: u8,
+    /// The low byte of the next refresh address. It starts each frame at
+    /// `$FF` and counts down once per refresh (Bauer, section 3.13).
+    refresh_counter: u8,
     /// Vertical border flip-flop. Set at the last raster line of the
     /// display window, cleared at the first (DEN=1 required). Gates
     /// whether the main FF can be cleared — when vert FF is set, the
@@ -827,6 +833,8 @@ impl Vic {
             lp_triggered: false,
             lp_line_low: false,
             last_bus_data: 0,
+            phi1_data: 0,
+            refresh_counter: 0xFF,
             border_vert_ff: true,
             border_main_ff: true,
             vc: 0,
@@ -865,6 +873,8 @@ impl Vic {
         // runs every cycle (not just visible) so the shift register + DMA-halt
         // housekeeping stay correct through the border.
         self.advance_sprite_chain(memory);
+        self.phi1_data =
+            self.fetch_phi1(memory, display_active_at_phi1 && !forced_g_access_delayed);
         self.run_sprite_draw_cycle();
 
         self.update_border_flip_flops();
@@ -1591,6 +1601,49 @@ impl Vic {
         }
     }
 
+    /// Make this cycle's Phi1 access and return its byte.
+    ///
+    /// The VIC-II reads memory in the first half of every cycle, whatever it
+    /// is drawing: sprite pointers and the middle byte of each sprite line,
+    /// five refreshes, forty graphics accesses, and idle accesses in the rest
+    /// (Bauer, sections 3.6.3 and 3.13). A pointer is fetched even when its
+    /// sprite is off; the middle byte needs the sprite's DMA, and is an idle
+    /// access without it.
+    ///
+    /// The byte stays on the bus into Phi2, so a CPU read that nothing
+    /// answers sees it. This runs after the sprite chain, which has already
+    /// read the pointer or the middle byte.
+    fn fetch_phi1(&mut self, memory: &dyn VicMemory, graphics_active: bool) -> u8 {
+        let c = self.raster_cycle;
+        if self.raster_line == 0 && c == self.cpu_line_edge_cycle() {
+            self.refresh_counter = 0xFF;
+        }
+        if self.sprite_paccess_cycle(c).is_some() {
+            return self.phi1_data;
+        }
+        if let Some(i) = self.sprite_saccess_cycle(c)
+            && self.chain.dma_active(i)
+        {
+            return self.chain_data[i][1];
+        }
+        match c {
+            11..=15 => {
+                let address = 0x3F00 | u16::from(self.refresh_counter);
+                self.refresh_counter = self.refresh_counter.wrapping_sub(1);
+                memory.read_vram(self.vram_addr(address))
+            }
+            16..=55 => {
+                let col = usize::from(self.vmli);
+                if graphics_active && col < 40 {
+                    self.fetch_display_graphics(col, memory).gbuf
+                } else {
+                    self.fetch_idle_graphics(memory).gbuf
+                }
+            }
+            _ => memory.read_vram(self.vram_addr(0x3FFF)),
+        }
+    }
+
     /// Accumulate sprite-sprite (`$D01E`) and sprite-background (`$D01F`)
     /// collisions from this cycle's sprite coverage, and raise the collision
     /// IRQs on the first hit. Runs every cycle — including the border and
@@ -1738,18 +1791,19 @@ impl Vic {
     }
 
     /// Chain p-access: read the sprite pointer and data byte 0 addressed by MC,
-    /// latch the pointer base, advance MC. Gated by the chain's DMA state.
+    /// latch the pointer base, advance MC. The pointer is a Phi1 access and
+    /// happens every line; the rest is gated by the chain's DMA state.
     fn chain_paccess(&mut self, memory: &dyn VicMemory, i: usize) {
+        let ptr_addr = self.screen_base() + 0x03F8 + i as u16;
+        self.phi1_data = memory.read_vram(self.vram_addr(ptr_addr));
         if !self.chain.dma_active(i) {
             return;
         }
-        let ptr_addr = self.screen_base() + 0x03F8 + i as u16;
-        let base = u16::from(memory.read_vram(self.vram_addr(ptr_addr))) << 6;
+        let base = u16::from(self.phi1_data) << 6;
         self.chain_fetch_base[i] = base;
         let mc = self.chain.mc(i);
         self.chain_data[i][0] = memory.read_vram(self.vram_addr(base + u16::from(mc)));
-        // Retain the sprite DMA byte for diagnostics and the current
-        // colour-RAM read path. Unused VIC registers independently read FF.
+        // Retain the sprite DMA byte for diagnostics.
         self.last_bus_data = self.chain_data[i][0];
         self.chain.advance_mc(i);
     }
@@ -2284,10 +2338,19 @@ impl Vic {
         u32::from(self.last_visible_line - self.first_visible_line)
     }
 
-    /// The most recent matrix or sprite DMA byte retained by the model.
-    /// The machine uses its upper nibble for colour-RAM reads. This does not
-    /// yet represent every Phi1 fetch (issue #1713). Unused VIC registers
-    /// independently return `$FF`.
+    /// The byte the chip fetched in the Phi1 half of the last cycle.
+    ///
+    /// It is still on the bus when the CPU reads in Phi2, so a machine returns
+    /// it wherever nothing else drives the bus: the top four bits of colour
+    /// RAM, and expansion I/O that no cartridge answers. Unused VIC registers
+    /// don't show it; they return `$FF`.
+    #[must_use]
+    pub const fn phi1_data(&self) -> u8 {
+        self.phi1_data
+    }
+
+    /// The most recent matrix or sprite DMA byte, for diagnostics.
+    /// [`Vic::phi1_data`] is what a CPU sees on the bus.
     #[must_use]
     pub const fn last_bus_data(&self) -> u8 {
         self.last_bus_data
@@ -3394,6 +3457,66 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Sprite 0 is on and the rest are off, on a line below the display, so
+    /// one line shows a pointer with and without DMA, a middle byte, the
+    /// refresh countdown and the idle accesses. Each source holds its own
+    /// byte.
+    #[test]
+    fn each_phi1_slot_fetches_from_its_own_source() {
+        for model in [
+            VicModel::Pal6569,
+            VicModel::Pal8565,
+            VicModel::Ntsc6567,
+            VicModel::Ntsc8562,
+            VicModel::Ntsc6567R56A,
+        ] {
+            let (mut vic, mut memory) = make_vic_and_memory_model(model);
+            vic.write(0x18, 0x14); // screen at $0400
+            for i in 0..8u16 {
+                memory.ram_write(0x07F8 + i, 0xC0 + i as u8);
+            }
+            for i in 0..=0xFFu16 {
+                memory.ram_write(0x3F00 + i, i as u8);
+            }
+            for i in 0..63u16 {
+                memory.ram_write(0x3000 + i, 0x40 + i as u8);
+            }
+            vic.write(0x01, 60);
+            vic.write(0x15, 0x01);
+            // Line 62 is the second line that fetches sprite 0's data.
+            advance_until(&mut vic, &memory, 61, 57);
+            let mut seen = Vec::new();
+            for _ in 0..u32::from(model.cycles_per_line()) {
+                let cycle = vic.raster_cycle();
+                tick_vic(&mut vic, &memory);
+                seen.push((cycle, vic.phi1_data()));
+            }
+            let at = |cycle| seen.iter().find(|(c, _)| *c == cycle).expect("cycle").1;
+            let timing = model.sprite_timing();
+            let line = model.cycles_per_line();
+            for (i, (pointer, _)) in timing.paccess.iter().enumerate() {
+                assert_eq!(at(*pointer), 0xC0 + i as u8, "{model:?} pointer {i}");
+                let middle = at((pointer + 1) % line);
+                if i == 0 {
+                    assert!(
+                        (0x40..0x7F).contains(&middle),
+                        "{model:?} middle {middle:02X}"
+                    );
+                    assert_eq!((middle - 0x40) % 3, 1, "{model:?} middle byte of three");
+                } else {
+                    assert_eq!(middle, 0xFF, "{model:?} sprite {i} is off");
+                }
+            }
+            // Sixty-two lines of five refreshes precede this one.
+            let first = 0xFFu8.wrapping_sub((62 * 5 % 256) as u8);
+            for slot in 0..5 {
+                assert_eq!(at(11 + slot), first - slot, "{model:?} refresh {slot}");
+            }
+            assert_eq!(at(16), 0xFF, "{model:?} idle graphics");
+            assert_eq!(at(56), 0xFF, "{model:?} idle");
         }
     }
 
