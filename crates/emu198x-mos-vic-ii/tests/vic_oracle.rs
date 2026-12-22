@@ -17,10 +17,12 @@ use emu198x_mos_vic_ii::{Vic, VicMemory, VicModel, VicPhi2Bus};
 const CYCLES_PER_LINE: u32 = 63;
 const LINES_PER_FRAME: u32 = 312;
 
-// $D018 = 0x18 → video matrix at $0400-$07FF, char base at $2000.
+// $D018 = 0x18 → video matrix at $0400-$07E7, char base at $2000.
 const REG_D018: u8 = 0x18;
 const SCREEN_LO: u16 = 0x0400;
-const SCREEN_HI: u16 = 0x0800;
+/// The matrix is 1,000 bytes. The sprite pointers at the end of its 1 KiB are
+/// read on every line, whether or not the sprites are on.
+const SCREEN_HI: u16 = SCREEN_LO + 1000;
 
 // A badline (line & 7 == YSCROLL=0, inside the display window) that is also
 // inside the RSEL=1 character render window ($33..$FB), so both the c-access
