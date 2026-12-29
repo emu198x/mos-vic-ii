@@ -133,6 +133,18 @@ impl SpriteSequencer {
         self.active &= !(1 << sprite);
     }
 
+    /// Whether no sprite is shifting out and none can start in the eight dots
+    /// from `xpos`, given the present pending set.
+    pub(crate) fn is_idle(&self, xpos: i32) -> bool {
+        self.active == 0
+            && (self.pending == 0
+                || !self
+                    .x_pipe
+                    .iter()
+                    .enumerate()
+                    .any(|(s, x)| self.pending & (1 << s) != 0 && (xpos..xpos + 8).contains(x)))
+    }
+
     /// Trigger any pending sprite whose X matches this beam pixel (VICE
     /// `trigger_sprites`): arm its expansion + multicolour flip-flops and mark
     /// it active so `draw_pixel` starts shifting it out.

@@ -28,6 +28,8 @@ mod sprite_fetch_chain;
 use sprite_fetch_chain::SpriteFetchChain;
 use sprite_sequencer::{SpritePixel, SpriteSequencer};
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 
@@ -472,6 +474,39 @@ impl GraphicsSequencer {
         sample_xscroll: bool,
     ) -> ([u8; 8], u8) {
         let mode11 = (d011 & 0x60) >> 2;
+        let mode16 = (d016 & 0x10) >> 2;
+        let mut sources = [0; 8];
+        let mut fg_mask = 0;
+        if self.vmode11 == mode11 && self.vmode16 == mode16 {
+            // The mode is the same for the whole cycle, so only the load at
+            // XSCROLL divides it.
+            let load = self.xscroll.min(8);
+            fg_mask |= self.shift_out(&mut sources, 0..load);
+            if load < 8 {
+                self.shift = data.gbuf;
+                self.vbuf = data.vbuf;
+                self.cbuf = data.cbuf;
+                self.mc_flop = true;
+                fg_mask |= self.shift_out(&mut sources, load..8);
+            }
+            if sample_xscroll {
+                self.xscroll = d016 & 0x07;
+            }
+            return (sources, fg_mask);
+        }
+        self.draw_dot_by_dot(data, d011, d016, colour_latency, sample_xscroll)
+    }
+
+    /// The same eight dots, with the mode free to change part-way through.
+    fn draw_dot_by_dot(
+        &mut self,
+        data: GraphicsData,
+        d011: u8,
+        d016: u8,
+        colour_latency: bool,
+        sample_xscroll: bool,
+    ) -> ([u8; 8], u8) {
+        let mode11 = (d011 & 0x60) >> 2;
         let mut sources = [0; 8];
         let mut fg_mask = 0;
         for dot in 0..8u8 {
@@ -519,15 +554,7 @@ impl GraphicsSequencer {
             let vmode = self.vmode11 | self.vmode16;
             let pixel = self.pixel;
             fg_mask |= ((pixel >> 1) & 1) << dot;
-            sources[usize::from(dot)] = match GRAPHICS_COLOURS[usize::from(vmode | pixel)] {
-                GraphicsColour::Register(register) => register,
-                GraphicsColour::VbufLow => self.vbuf & 0x0F,
-                GraphicsColour::VbufHigh => self.vbuf >> 4,
-                GraphicsColour::Cbuf => self.cbuf & 0x0F,
-                GraphicsColour::CbufMulticolour => self.cbuf & 0x07,
-                GraphicsColour::Extended => 0x21 + (self.vbuf >> 6),
-                GraphicsColour::None => 0x00,
-            };
+            sources[usize::from(dot)] = self.colour(vmode | pixel);
         }
         if !colour_latency {
             self.vmode11 = mode11;
@@ -536,6 +563,59 @@ impl GraphicsSequencer {
             self.xscroll = d016 & 0x07;
         }
         (sources, fg_mask)
+    }
+
+    /// The colour source `ECM | BMM | MCM | pixel` selects from the entries
+    /// loaded with the shift register.
+    fn colour(&self, index: u8) -> u8 {
+        match GRAPHICS_COLOURS[usize::from(index)] {
+            GraphicsColour::Register(register) => register,
+            GraphicsColour::VbufLow => self.vbuf & 0x0F,
+            GraphicsColour::VbufHigh => self.vbuf >> 4,
+            GraphicsColour::Cbuf => self.cbuf & 0x0F,
+            GraphicsColour::CbufMulticolour => self.cbuf & 0x07,
+            GraphicsColour::Extended => 0x21 + (self.vbuf >> 6),
+            GraphicsColour::None => 0x00,
+        }
+    }
+
+    /// Shift out `dots` with neither the mode nor the loaded entries changing,
+    /// and return their foreground mask.
+    fn shift_out(&mut self, sources: &mut [u8; 8], dots: Range<u8>) -> u8 {
+        if dots.is_empty() {
+            return 0;
+        }
+        let vmode = self.vmode11 | self.vmode16;
+        let multicolour = self.vmode11 & VMODE_BMM != 0 || self.cbuf & 0x08 != 0;
+        let mut fg_mask = 0;
+        if self.vmode16 != 0 && multicolour {
+            let colours = [0, 1, 2, 3].map(|pixel| self.colour(vmode | pixel));
+            for dot in dots {
+                if self.mc_flop {
+                    self.pixel = self.shift >> 6;
+                }
+                self.shift <<= 1;
+                self.mc_flop = !self.mc_flop;
+                fg_mask |= (self.pixel >> 1) << dot;
+                sources[usize::from(dot)] = colours[usize::from(self.pixel)];
+            }
+        } else {
+            let set = if self.vmode16 == 0 && multicolour {
+                2
+            } else {
+                3
+            };
+            let colours = [self.colour(vmode), self.colour(vmode | set)];
+            for dot in dots {
+                let bit = self.shift >> 7;
+                self.pixel = bit * set;
+                self.shift <<= 1;
+                self.mc_flop = !self.mc_flop;
+                fg_mask |= bit << dot;
+                sources[usize::from(dot)] = colours[usize::from(bit)];
+            }
+        }
+        fg_mask
     }
 }
 
@@ -765,6 +845,12 @@ pub struct Vic {
     /// ([`VicModel::has_grey_dot`]); the timing it implies is held in the
     /// fields above.
     model: VicModel,
+}
+
+/// A sprite line's three bytes as the sequencer shifts them out, first byte
+/// first.
+fn pack_sprite_data([first, middle, last]: [u8; 3]) -> u32 {
+    (u32::from(first) << 16) | (u32::from(middle) << 8) | u32::from(last)
 }
 
 impl Vic {
@@ -1245,21 +1331,30 @@ impl Vic {
     /// the next line, 3-7 on the current line (1/3/5/7/9). NTSC's two extra
     /// cycles shift this (see `SPRITE_TIMING_NTSC`).
     fn sprite_paccess_cycle(&self, cycle: u8) -> Option<(usize, bool)> {
-        self.timing
-            .paccess
-            .iter()
-            .position(|&(c, _)| c == cycle)
-            .map(|i| (i, self.timing.paccess[i].1))
+        let slot = self.sprite_slot(cycle);
+        (slot < 16 && slot & 1 == 0).then(|| {
+            let i = usize::from(slot / 2);
+            (i, self.timing.paccess[i].1)
+        })
     }
 
     /// The sprite whose s-access (data bytes 1 and 2) falls on this cycle. The
     /// s-access is always the cycle after the sprite's p-access.
     fn sprite_saccess_cycle(&self, cycle: u8) -> Option<usize> {
-        let cpl = self.cycles_per_line;
-        self.timing
-            .paccess
-            .iter()
-            .position(|&(c, _)| (c + 1) % cpl == cycle)
+        let slot = self.sprite_slot(cycle);
+        (slot < 16 && slot & 1 != 0).then(|| usize::from(slot / 2))
+    }
+
+    /// Cycles since sprite 0's p-access, wrapping at the line. Every model
+    /// fetches the sprites back to back, two cycles each, so the first 16 are
+    /// the p-access and s-access of each sprite in turn.
+    fn sprite_slot(&self, cycle: u8) -> u8 {
+        let first = self.timing.paccess[0].0;
+        if cycle >= first {
+            cycle - first
+        } else {
+            cycle + self.cycles_per_line - first
+        }
     }
 
     fn render_pixels(
@@ -1327,15 +1422,19 @@ impl Vic {
         // and the next have set the mode bits it reads. Collisions happen
         // now, so they use the foreground the cell would have if neither
         // access changed `$D011` or `$D016`.
-        let mut fg_mask = match graphics {
-            Some(input) => {
+        //
+        // Only a sprite dot outside the border can collide with it, so
+        // nothing else needs the cell drawn twice.
+        let sprites_drawn = self.sprite_cycle_cov != [0; 8];
+        let fg_mask = match graphics {
+            Some(input) if sprites_drawn && !self.border_main_ff => {
                 let mut sequencer = self.sequencer;
                 if let Some(previous) = self.colour_stage[1].and_then(|cell| cell.graphics) {
                     self.draw_graphics_with(&mut sequencer, previous);
                 }
                 self.draw_graphics_with(&mut sequencer, input).1
             }
-            None => 0,
+            _ => 0,
         };
 
         // Sprites sit above the graphics, subject to `$D01B`; the colour
@@ -1364,9 +1463,6 @@ impl Vic {
         // pass. No foreground collides under the main border flip-flop. The
         // collision accumulation itself lives in `accumulate_sprite_collisions`
         // (called from `tick`) so it runs in the border too.
-        if self.border_main_ff {
-            fg_mask = 0;
-        }
         self.gfx_fg_mask = fg_mask;
 
         Some(PendingCell {
@@ -1653,7 +1749,12 @@ impl Vic {
     /// only sprite-sprite collisions register there.
     fn accumulate_sprite_collisions(&mut self) {
         let fg_mask = self.gfx_fg_mask;
-        for px in 0..8usize {
+        let covered = if self.sprite_cycle_cov == [0; 8] {
+            0
+        } else {
+            8
+        };
+        for px in 0..covered {
             let cov = self.sprite_cycle_cov[px];
             if cov.count_ones() >= 2 {
                 self.sprite_sprite_collision |= cov;
@@ -1710,20 +1811,21 @@ impl Vic {
     fn advance_sprite_chain(&mut self, memory: &dyn VicMemory) {
         let c = self.raster_cycle;
         let enable = self.regs[0x15];
-        let y = self.sprite_y_array();
         let raster_low = self.raster_line as u8;
 
         if c == 16 {
             self.chain.update_mcbase();
         }
         if c == self.timing.chk_dma[0] || c == self.timing.chk_dma[1] {
-            self.chain.check_dma(enable, y, raster_low);
+            self.chain
+                .check_dma(enable, self.sprite_y_array(), raster_low);
         }
         if c == self.timing.chk_exp {
             self.chain.check_exp(self.regs[0x17]);
         }
         if c == self.timing.chk_disp {
-            self.chain.check_display(enable, y, raster_low);
+            self.chain
+                .check_display(enable, self.sprite_y_array(), raster_low);
         }
 
         if let Some((i, _)) = self.sprite_paccess_cycle(c) {
@@ -1743,7 +1845,6 @@ impl Vic {
     /// foreground-priority composite happens in `render_pixels`.
     fn run_sprite_draw_cycle(&mut self) {
         let c = self.raster_cycle;
-        let expx = self.regs[0x1D];
         let dma0 = self.sprite_paccess_cycle(c).map(|(i, _)| i);
         let dma2 = self.sprite_saccess_cycle(c);
         let xpos_base = (i32::from(c) - i32::from(FIRST_VISIBLE_CYCLE)) * 8;
@@ -1752,6 +1853,29 @@ impl Vic {
             .set_x_positions(self.sprite_fb_x_array());
         self.sprite_sequencer.set_mc_bits(self.regs[0x1C]);
 
+        if c != self.timing.chk_disp && self.sprite_sequencer.is_idle(xpos_base) {
+            // No sprite is shifting and none starts in this cycle, so only
+            // the DMA housekeeping below is left.
+            if let Some(i) = dma0 {
+                self.sprite_sequencer.set_halt(i);
+            }
+            if let Some(i) = dma2 {
+                self.sprite_sequencer
+                    .load_data(i, pack_sprite_data(self.chain_data[i]));
+                self.sprite_sequencer.clear_halt(i);
+            }
+            self.sprite_cycle_px = [None; 8];
+            self.sprite_cycle_cov = [0; 8];
+            return;
+        }
+        self.draw_sprite_dots(xpos_base, dma0, dma2);
+    }
+
+    /// The draw stage's eight dots, with its housekeeping at the dot it
+    /// belongs to.
+    fn draw_sprite_dots(&mut self, xpos_base: i32, dma0: Option<usize>, dma2: Option<usize>) {
+        let c = self.raster_cycle;
+        let expx = self.regs[0x1D];
         for px in 0..8usize {
             match px {
                 2 => {
@@ -1769,10 +1893,8 @@ impl Vic {
                         self.sprite_sequencer.set_pending(self.chain.display_bits());
                     }
                     if let Some(i) = dma2 {
-                        let d = self.chain_data[i];
-                        let data =
-                            (u32::from(d[0]) << 16) | (u32::from(d[1]) << 8) | u32::from(d[2]);
-                        self.sprite_sequencer.load_data(i, data);
+                        self.sprite_sequencer
+                            .load_data(i, pack_sprite_data(self.chain_data[i]));
                     }
                 }
                 7 => {
@@ -1855,6 +1977,9 @@ impl Vic {
     }
 
     fn sprite_ba_low(&self) -> bool {
+        if !self.chain.any_dma() {
+            return false;
+        }
         let c = self.raster_cycle;
         let cpl = self.cycles_per_line;
         // BA drops for the three cycles before a sprite's p-access through its
@@ -3002,6 +3127,32 @@ mod tests {
     /// The draw stage shifts the pixels out there regardless, so the
     /// sprite-sprite collision must still register in `$D01E`. Hardware
     /// detects collisions wherever sprite data is shifted, not only on-screen.
+    #[test]
+    fn graphics_under_the_side_border_do_not_collide() {
+        // Seven solid sprite dots over solid text at the display's left edge.
+        // 38 columns put the border over them; 40 columns do not.
+        for (d016, collides) in [(0x08, 1), (0x00, 0)] {
+            let mut memory = TestMemory::new(&[0xFF; 4096]);
+            let mut vic = Vic::new(VicModel::Pal6569);
+            for (register, value) in [
+                (0x15, 0x01),
+                (0x11, 0x1B),
+                (0x16, d016),
+                (0x18, 0x14),
+                (0x00, 24),
+                (0x01, 60),
+            ] {
+                vic.write(register, value);
+            }
+            memory.ram_write(0x07F8, 0x80);
+            for row in 0..21 {
+                memory.ram_write(0x2000 + row * 3, 0xFE);
+            }
+            advance_to(&mut vic, &memory, 100, 0);
+            assert_eq!(vic.read(0x1F), collides, "$D016 = {d016:#04x}");
+        }
+    }
+
     #[test]
     fn sprite_sprite_collision_registers_in_the_border() {
         let (mut vic, mut memory) = make_vic_and_memory();
@@ -5160,5 +5311,142 @@ mod tests {
             assert!(vic.raster_line() <= 258, "didn't fire");
         }
         assert_eq!(vic.raster_line(), 257);
+    }
+
+    /// A small xorshift generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 16
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+    }
+
+    #[test]
+    fn cells_in_one_mode_match_drawing_dot_by_dot() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut quick = GraphicsSequencer::default();
+        let mut full = quick;
+        let (mut d011, mut d016) = (0x1B, 0x08);
+        let mut steady = 0_u32;
+        for cell in 0..200_000 {
+            // Long runs in one mode, with a change every few cells.
+            if random.below(6) == 0 {
+                d011 = random.byte();
+            }
+            if random.below(6) == 0 {
+                d016 = random.byte();
+            }
+            let data = GraphicsData {
+                gbuf: random.byte(),
+                vbuf: random.byte(),
+                cbuf: random.byte(),
+            };
+            let (latency, sample) = (random.below(2) == 0, random.below(4) != 0);
+            steady += u32::from(
+                quick.vmode11 == (d011 & 0x60) >> 2 && quick.vmode16 == (d016 & 0x10) >> 2,
+            );
+            assert_eq!(
+                quick.draw(data, d011, d016, latency, sample),
+                full.draw_dot_by_dot(data, d011, d016, latency, sample),
+                "cell {cell}"
+            );
+            assert_eq!(quick, full, "cell {cell}");
+        }
+        assert!(steady > 50_000, "only {steady} cells kept one mode");
+    }
+
+    #[test]
+    fn idle_sprite_cycles_match_drawing_every_dot() {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let (mut vic, mut memory) = make_vic_and_memory();
+        for address in 0..=u16::MAX {
+            memory.ram_write(address, random.byte());
+        }
+        let mut idle = 0_u32;
+        for cycle in 0..30_000 {
+            if random.below(30) == 0 {
+                // Positions, enables and expansion; the lines the sprites
+                // start on stay near the beam so that many are drawn.
+                let register = [0x15, 0x17, 0x1C, 0x1D, 0x10][random.below(5) as usize];
+                vic.write(register, random.byte());
+                let sprite = random.below(8) as u8;
+                vic.write(sprite * 2, random.byte());
+                let near = vic.raster_line() as u8;
+                vic.write(sprite * 2 + 1, near.wrapping_add(random.below(4) as u8));
+            }
+            tick_vic(&mut vic, &memory);
+
+            let c = vic.raster_cycle;
+            let xpos = (i32::from(c) - i32::from(FIRST_VISIBLE_CYCLE)) * 8;
+            idle += u32::from(vic.sprite_sequencer.is_idle(xpos));
+            let before = vic.sprite_sequencer.clone();
+            let dots = (vic.sprite_cycle_px, vic.sprite_cycle_cov);
+            vic.run_sprite_draw_cycle();
+            let quick = format!(
+                "{:?} {:?} {:?}",
+                vic.sprite_sequencer, vic.sprite_cycle_px, vic.sprite_cycle_cov
+            );
+            vic.sprite_sequencer = before.clone();
+            vic.sprite_sequencer
+                .set_x_positions(vic.sprite_fb_x_array());
+            vic.sprite_sequencer.set_mc_bits(vic.regs[0x1C]);
+            vic.draw_sprite_dots(
+                xpos,
+                vic.sprite_paccess_cycle(c).map(|(sprite, _)| sprite),
+                vic.sprite_saccess_cycle(c),
+            );
+            let full = format!(
+                "{:?} {:?} {:?}",
+                vic.sprite_sequencer, vic.sprite_cycle_px, vic.sprite_cycle_cov
+            );
+            assert_eq!(quick, full, "cycle {cycle}");
+            vic.sprite_sequencer = before;
+            (vic.sprite_cycle_px, vic.sprite_cycle_cov) = dots;
+        }
+        assert!(
+            (5_000..29_000).contains(&idle),
+            "{idle} of the cycles were idle"
+        );
+    }
+
+    #[test]
+    fn sprite_accesses_follow_each_models_timetable() {
+        for model in [
+            VicModel::Pal6569,
+            VicModel::Pal8565,
+            VicModel::Ntsc6567,
+            VicModel::Ntsc6567R56A,
+            VicModel::Ntsc8562,
+        ] {
+            let vic = Vic::new(model);
+            let timetable = vic.timing.paccess;
+            for cycle in 0..vic.cycles_per_line {
+                let pointer = timetable.iter().position(|&(at, _)| at == cycle);
+                assert_eq!(
+                    vic.sprite_paccess_cycle(cycle),
+                    pointer.map(|sprite| (sprite, timetable[sprite].1)),
+                    "{model:?}, cycle {cycle}"
+                );
+                assert_eq!(
+                    vic.sprite_saccess_cycle(cycle),
+                    timetable
+                        .iter()
+                        .position(|&(at, _)| (at + 1) % vic.cycles_per_line == cycle),
+                    "{model:?}, cycle {cycle}"
+                );
+            }
+        }
     }
 }
