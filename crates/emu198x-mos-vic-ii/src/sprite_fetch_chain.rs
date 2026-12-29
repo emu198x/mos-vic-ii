@@ -61,6 +61,11 @@ impl SpriteFetchChain {
         self.dma & (1 << sprite) != 0
     }
 
+    /// Whether any sprite's DMA is active this line.
+    pub(crate) fn any_dma(&self) -> bool {
+        self.dma != 0
+    }
+
     /// MCBASE update (VICE `sprite_mcbase_update`, cyc 16): latch MCBASE from MC
     /// while the expansion flop is set; a sprite whose MCBASE reaches 63 has
     /// streamed all 21 rows, so its DMA ends.
