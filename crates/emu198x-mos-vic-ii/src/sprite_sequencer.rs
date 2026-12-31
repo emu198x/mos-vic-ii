@@ -107,10 +107,20 @@ impl SpriteSequencer {
         self.x_pipe = x;
     }
 
-    /// Latch `$D01C` multicolour-enable (VICE `update_sprite_mc_bits_6569`,
-    /// pixel 7 of the cycle for the 6569). Clearing a bit resets that sprite's
-    /// MC flip-flop.
-    pub(crate) fn set_mc_bits(&mut self, mc_bits: u8) {
+    /// Latch `$D01C` multicolour-enable as the HMOS-II 8562/8565 do (VICE
+    /// `update_sprite_mc_bits_8565`, pixel 6 of the cycle). A changed bit
+    /// toggles that sprite's MC flip-flop, but only while its expansion
+    /// flip-flop is clear.
+    pub(crate) fn set_mc_bits_hmos(&mut self, mc_bits: u8) {
+        let toggled = mc_bits ^ self.mc_bits;
+        self.mc_flops ^= toggled & !self.expx_flops;
+        self.mc_bits = mc_bits;
+    }
+
+    /// Latch `$D01C` multicolour-enable as the NMOS 6567/6569 do (VICE
+    /// `update_sprite_mc_bits_6569`, pixel 7 of the cycle). A changed bit
+    /// clears that sprite's MC flip-flop.
+    pub(crate) fn set_mc_bits_nmos(&mut self, mc_bits: u8) {
         let toggled = mc_bits ^ self.mc_bits;
         self.mc_flops &= !toggled;
         self.mc_bits = mc_bits;
@@ -245,7 +255,7 @@ mod tests {
         seq.load_data(0, 0xC0_0000);
         seq.set_x_positions([x0, 0, 0, 0, 0, 0, 0, 0]);
         seq.set_pending(0x01);
-        seq.set_mc_bits(0x00);
+        seq.set_mc_bits_nmos(0x00);
 
         // Before X: transparent.
         assert_eq!(seq.draw_pixel(x0 - 1, 0x00).winner, None);
@@ -291,7 +301,7 @@ mod tests {
         seq.load_data(0, 0b01_10 << 20);
         seq.set_x_positions([x0, 0, 0, 0, 0, 0, 0, 0]);
         seq.set_pending(0x01);
-        seq.set_mc_bits(0x01); // sprite 0 multicolour
+        seq.set_mc_bits_nmos(0x01); // sprite 0 multicolour
 
         // First pair (two pixels) carry selector 1.
         assert_eq!(seq.draw_pixel(x0, 0x00).winner.map(|p| p.selector), Some(1));
@@ -319,7 +329,7 @@ mod tests {
         seq.load_data(1, 0x80_0000); // sprite 1: top pixel set
         seq.set_x_positions([x0, x0, 0, 0, 0, 0, 0, 0]);
         seq.set_pending(0x03);
-        seq.set_mc_bits(0x00);
+        seq.set_mc_bits_nmos(0x00);
 
         // Both cover x0; sprite 0 wins, but both show in the coverage mask.
         let d = seq.draw_pixel(x0, 0x00);
