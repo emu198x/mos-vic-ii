@@ -83,6 +83,8 @@ of hardware.
 | Per-cycle BA, refresh, c-access and g-access schedule on PAL raster lines ([`tests/vic_oracle.rs`](https://github.com/emu198x/mos-vic-ii/blob/main/crates/emu198x-mos-vic-ii/tests/vic_oracle.rs)) | A schedule in [`src/oracle.rs`](https://github.com/emu198x/mos-vic-ii/blob/main/crates/emu198x-mos-vic-ii/src/oracle.rs), transcribed from VICE's `cycle_tab_pal[]` and `cycle_tab_ntsc[]` |
 | The oracle tables themselves | Structural totals, such as 40 c-accesses and five refreshes per line |
 | Sprite fetch chain and sprite sequencer | Unit tests of ports of VICE's sprite code; the test comments name no hardware source |
+| Mid-line writes to sprite X, `$D01B`, `$D01C` and `$D01D`, on all seven models | The dot each takes effect at in VICE's `draw_sprites8` |
+| Sprite collisions under the border, and the cycle they register | Bauer, sections 3.8.2 and 3.9, for the border; the VICE testbench's collision-cycle programs, whose expected results are from a C64 and a C64C, for the cycle |
 | Unused registers `$D02F`-`$D03F` | Bauer's register map and VICE 3.10, as the test comment says |
 
 The oracle file holds the NTSC 6567R8 schedule too, but the integration test
@@ -94,19 +96,8 @@ recording from a real chip.
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Amos-vic-ii),
 where this chip's issues carry the `chip:mos-vic-ii` label. This list was
-last checked against it on 10 December 2026.
+last checked against it on 31 December 2026.
 
-- **HMOS-II sprite multicolour timing.** Sprite multicolour bits update at dot
-  6 on the HMOS-II chips and dot 7 on NMOS. Changing that latch alone does
-  not fix it: the draw-input, X-expand and priority timing are coupled to it,
-  and two smaller attempts were rolled back.
-  ([emu198x#1630](https://github.com/emu198x/emu198x/issues/1630))
-- **Mid-line sprite X and X-expand writes land at the wrong dot.** A write to
-  a sprite's X position or to `$D01D` during a line starts or widens the
-  sprite at a different dot from VICE. Collisions are also taken when the cell
-  renders, so a `$D011` or `$D016` write in the next two cycles is not
-  reflected.
-  ([emu198x#1681](https://github.com/emu198x/emu198x/issues/1681))
 - **The Phi1 data byte is not tracked on every cycle.** The chip keeps the
   last byte it fetched for matrix and sprite data, but not for graphics or
   idle accesses. A CPU read of colour RAM's upper nibble therefore differs
@@ -122,14 +113,16 @@ last checked against it on 10 December 2026.
 
 These are places where I don't know that the crate is right.
 
-- **The references are emulators.** The sprite and mode-timing comparisons in
-  #1630 and #1681 use native VICE captures. They are not hardware evidence,
-  and #1630 says no physical-hardware parity claim is made for the sprite
-  stage. In #1681, VICE is itself one dot off the mode-split references at
-  some mode edges, and those references come from a different program
-  revision from the testbench, so neither side is an oracle.
-  ([emu198x#1630](https://github.com/emu198x/emu198x/issues/1630),
-  [emu198x#1681](https://github.com/emu198x/emu198x/issues/1681))
+- **The sprite dots come from an emulator.** Bauer's article gives no dot for
+  a mid-line write to a sprite register. The dots here, including the
+  different `$D01C` rules for NMOS and HMOS-II, are VICE's. The testbench's
+  notes compare its `spritesplit` programs with a C64C by eye. I know of no
+  measurement from a real chip that checks each dot.
+  ([emu198x#1630](https://github.com/emu198x/emu198x/issues/1630))
+- **The mode-split references disagree with VICE.** VICE is one dot off them
+  at some mode edges, and they come from a different program revision from
+  the testbench, so neither side is an oracle.
+  ([emu198x#1681](https://github.com/emu198x/emu198x/issues/1681))
 - **The Phi1 measurements are not from hardware.** The evidence in #1713 is
   from VICE and is described there as reference-emulator observation, not a
   physical capture. Late sprite DMA ownership, live pointer changes and

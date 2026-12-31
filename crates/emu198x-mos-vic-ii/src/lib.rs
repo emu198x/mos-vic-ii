@@ -109,7 +109,12 @@ use palette::PALETTE;
 /// vertical border the sequencer keeps shifting out zero graphics with the
 /// last g-access's matrix and colour entries, so an opened border shows the
 /// last character's background instead of `$D021` (#1661).
-pub const FRAME_ROUTING_VERSION: u32 = 11;
+///
+/// **Version 12** (2026-12-31): sprites are drawn as their cell leaves the
+/// colour stage, with VICE's register latches, X counter and DMA events. A
+/// mid-line write to a sprite's X, `$D01B`, `$D01C` or `$D01D` lands on its
+/// dot, on both chip families (#1630, #1681).
+pub const FRAME_ROUTING_VERSION: u32 = 12;
 
 /// CPU-side data visible during the VIC-II's Phi2 phase.
 ///
@@ -628,12 +633,16 @@ struct GraphicsInput {
     sample_xscroll: bool,
 }
 
-/// A CPU write to a colour register (`$D020`-`$D02E`) made after the most
-/// recent tick. The colour stage treats the first dot of the oldest cell
-/// specially when it names this register; see [`VicModel::has_grey_dot`].
+/// A CPU write made after the most recent tick to a register whose old value
+/// the next tick still needs. The colour stage treats the first dot of the
+/// oldest cell specially when it names a colour register just written; see
+/// [`VicModel::has_grey_dot`]. The sprite sequencer reads `$D01B` and `$D01D`
+/// two dots before the end of a cell, so dots 0-5 use the value before the
+/// write; see [`Vic::run_sprite_draw_cycle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ColourRegisterWrite {
-    /// The register written, as its symbolic source `$20`-`$2E`.
+struct RegisterWrite {
+    /// The register written: `$1B`, `$1D` or `$20`-`$2E`, which is also a
+    /// colour register's symbolic source.
     register: u8,
     /// The register's value before the write.
     previous: u8,
@@ -642,14 +651,15 @@ struct ColourRegisterWrite {
 /// One rendered cell waiting in the colour stage: its framebuffer offset and
 /// the source each dot selected, either a direct colour (`$00`-`$0F`) or a
 /// colour register (`$20`-`$2E`). The graphics sequencer draws the cell's
-/// g-access, and the sprites are composited over it, as the cell leaves the
-/// stage.
+/// g-access, the sprite sequencer draws the sprites, and the two are
+/// composited, as the cell leaves the stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingCell {
     fb_offset: usize,
     sources: [Option<u8>; 8],
     graphics: Option<GraphicsInput>,
-    /// Each dot's sprite colour source, from this cycle's sprite pixels.
+    /// Each dot's sprite colour source, filled in by the sprite sequencer as
+    /// the cell leaves the stage.
     sprites: [Option<u8>; 8],
     /// The dots whose sprite sits behind foreground graphics (`$D01B`).
     sprite_behind: u8,
@@ -760,16 +770,16 @@ pub struct Vic {
     chain: SpriteFetchChain,
     chain_data: [[u8; 3]; 8],
     chain_fetch_base: [u16; 8],
-    /// This cycle's 8 raw sprite pixels (pre-foreground-priority), produced by
-    /// the per-cycle draw pass and composited by `render_pixels`.
+    /// The 8 raw sprite pixels (pre-foreground-priority) of the cell the last
+    /// tick drew.
     sprite_cycle_px: [Option<SpritePixel>; 8],
-    /// This cycle's 8 sprite coverage masks (which sprites have a pixel), for
-    /// collision detection in the composite.
+    /// That cell's 8 sprite coverage masks (which sprites have a pixel), for
+    /// collision detection.
     sprite_cycle_cov: [u8; 8],
-    /// This cycle's graphics foreground mask (8 bits), latched by
-    /// `render_pixels` for the collision pass. Zero off the display window, so
-    /// sprite-background collisions only register over real foreground while
-    /// sprite-sprite collisions still register everywhere.
+    /// That cell's graphics foreground mask (8 bits), for the collision pass.
+    /// Zero where the cell has no sprite dot, or the sequencer shifts out no
+    /// graphics, so sprite-background collisions only register over real
+    /// foreground while sprite-sprite collisions still register everywhere.
     gfx_fg_mask: u8,
     sprite_sprite_collision: u8,
     sprite_bg_collision: u8,
@@ -839,8 +849,8 @@ pub struct Vic {
     /// first, waiting for their colour registers to be resolved. See
     /// [`Vic::resolve_oldest_cell`].
     colour_stage: [Option<PendingCell>; 2],
-    /// The colour-register write made since the last tick.
-    colour_write: Option<ColourRegisterWrite>,
+    /// The colour or sprite register write made since the last tick.
+    register_write: Option<RegisterWrite>,
     /// The chip revision. It selects the first-dot rule of the colour stage
     /// ([`VicModel::has_grey_dot`]); the timing it implies is held in the
     /// fields above.
@@ -931,7 +941,7 @@ impl Vic {
             display_border: true,
             display_border_history: [true; 2],
             colour_stage: [None; 2],
-            colour_write: None,
+            register_write: None,
             model,
         }
     }
@@ -954,24 +964,25 @@ impl Vic {
         let forced_g_access_delayed = self.forced_badline_output_delay == 2;
         self.resolve_forced_badline_cdata_carry(display_active_at_phi1);
 
-        // Advance the MC/MCBASE/exp-flop chain + its MC-addressed fetch (chain
-        // stage), then run the draw stage for this cycle's 8 pixels. The draw
-        // runs every cycle (not just visible) so the shift register + DMA-halt
-        // housekeeping stay correct through the border.
+        // Draw the sprites of the oldest cell in the colour stage, from the
+        // previous cycle's fetches and checks, before the chain stage runs
+        // this cycle's (MC/MCBASE/exp-flop and the MC-addressed fetch). The
+        // draw runs every cycle (not just visible) so the shift register +
+        // DMA-halt housekeeping stay correct through the border.
+        self.run_sprite_draw_cycle();
         self.advance_sprite_chain(memory);
         self.phi1_data =
             self.fetch_phi1(memory, display_active_at_phi1 && !forced_g_access_delayed);
-        self.run_sprite_draw_cycle();
 
         self.update_border_flip_flops();
         self.update_display_border();
         self.resolve_oldest_cell();
+        self.accumulate_sprite_collisions();
         let rendered = self.render_pixels(memory, display_active_at_phi1);
         self.colour_stage = [self.colour_stage[1], rendered];
         // The write has reached the cell that resolves its first dot early;
         // the CPU access after this tick may record the next.
-        self.colour_write = None;
-        self.accumulate_sprite_collisions();
+        self.register_write = None;
         self.advance_video_counters_after_g_access(display_active_at_phi1, forced_g_access_delayed);
         self.forced_badline_output_delay = self.forced_badline_output_delay.saturating_sub(1);
         self.check_badline();
@@ -1362,10 +1373,6 @@ impl Vic {
         memory: &dyn VicMemory,
         display_active_at_phi1: bool,
     ) -> Option<PendingCell> {
-        // Cleared every cycle so the collision pass sees no foreground off the
-        // display window (borders, retrace); render_pixels re-latches it below
-        // only where graphics data is actually shifted out.
-        self.gfx_fg_mask = 0;
         if self.raster_line < self.first_visible_line || self.raster_line >= self.last_visible_line
         {
             return None;
@@ -1418,59 +1425,12 @@ impl Vic {
                 && (DISPLAY_START_CYCLE - 2..DISPLAY_END_CYCLE - 2).contains(&self.raster_cycle),
         });
 
-        // The sequencer draws this cell once the CPU accesses of this cycle
-        // and the next have set the mode bits it reads. Collisions happen
-        // now, so they use the foreground the cell would have if neither
-        // access changed `$D011` or `$D016`.
-        //
-        // Only a sprite dot outside the border can collide with it, so
-        // nothing else needs the cell drawn twice.
-        let sprites_drawn = self.sprite_cycle_cov != [0; 8];
-        let fg_mask = match graphics {
-            Some(input) if sprites_drawn && !self.border_main_ff => {
-                let mut sequencer = self.sequencer;
-                if let Some(previous) = self.colour_stage[1].and_then(|cell| cell.graphics) {
-                    self.draw_graphics_with(&mut sequencer, previous);
-                }
-                self.draw_graphics_with(&mut sequencer, input).1
-            }
-            _ => 0,
-        };
-
-        // Sprites sit above the graphics, subject to `$D01B`; the colour
-        // stage composites them once the graphics are drawn. The border is
-        // painted over both there too, where the VICE border phase is known
-        // (see `apply_border`).
-        let priority = self.regs[0x1B];
-        let mut sprites = [None; 8];
-        let mut sprite_behind = 0;
-        for (px, sprite) in sprites.iter_mut().enumerate() {
-            let Some(sp) = self.sprite_cycle_px[px] else {
-                continue;
-            };
-            let i = sp.sprite as usize;
-            *sprite = Some(match sp.selector {
-                1 => 0x25,
-                3 => 0x26,
-                _ => 0x27 + i as u8,
-            });
-            if priority & (1 << i) != 0 {
-                sprite_behind |= 1 << px;
-            }
-        }
-
-        // Latch this cycle's foreground mask for the every-cycle collision
-        // pass. No foreground collides under the main border flip-flop. The
-        // collision accumulation itself lives in `accumulate_sprite_collisions`
-        // (called from `tick`) so it runs in the border too.
-        self.gfx_fg_mask = fg_mask;
-
         Some(PendingCell {
             fb_offset,
             sources: output_sources,
             graphics,
-            sprites,
-            sprite_behind,
+            sprites: [None; 8],
+            sprite_behind: 0,
         })
     }
 
@@ -1490,8 +1450,9 @@ impl Vic {
         )
     }
 
-    /// Draw the graphics of the cell leaving the colour stage and composite
-    /// its sprites.
+    /// Draw the graphics of the cell leaving the colour stage, latch their
+    /// foreground mask for the collision pass, and composite the cell's
+    /// sprites, which sit above the graphics subject to `$D01B`.
     ///
     /// The cell was rendered two ticks ago, so the registers now hold the CPU
     /// writes of its own cycle and the next. VICE x64sc draws a cell from the
@@ -1508,6 +1469,9 @@ impl Vic {
             self.sequencer = sequencer;
             cell.sources = sources.map(Some);
             fg_mask = fg;
+        }
+        if self.sprite_cycle_cov != [0; 8] {
+            self.gfx_fg_mask = fg_mask;
         }
         for (px, output) in cell.sources.iter_mut().enumerate() {
             let Some(sprite) = cell.sprites[px] else {
@@ -1558,6 +1522,13 @@ impl Vic {
 
     /// Resolve both cells still waiting in the colour stage.
     fn flush_colour_stage(&mut self) {
+        if self.colour_stage[0].is_some() {
+            // The next tick draws these sprites again, for the sequencer's
+            // own state and for collisions, so leave the sequencer as it is.
+            let sequencer = self.sprite_sequencer.clone();
+            self.run_sprite_draw_cycle();
+            self.sprite_sequencer = sequencer;
+        }
         self.resolve_oldest_cell();
         self.colour_stage = [self.colour_stage[1], None];
         self.resolve_oldest_cell();
@@ -1578,6 +1549,9 @@ impl Vic {
     /// `viciisc/vicii-draw-cycle.c`), so it still shows the old value. The
     /// HMOS-II 8562/8565 show light grey there (`draw_colors_8565`).
     fn resolve_oldest_cell(&mut self) {
+        // No cell, no foreground: outside the framebuffer the sequencer only
+        // shifts out zeros.
+        self.gfx_fg_mask = 0;
         let Some(mut cell) = self.colour_stage[0].take() else {
             return;
         };
@@ -1590,7 +1564,7 @@ impl Vic {
             let Some(source) = source else {
                 continue;
             };
-            let colour_index = match self.colour_write {
+            let colour_index = match self.register_write {
                 Some(write) if px == 0 && write.register == source => {
                     if self.model.has_grey_dot() {
                         0x0F
@@ -1741,12 +1715,21 @@ impl Vic {
     }
 
     /// Accumulate sprite-sprite (`$D01E`) and sprite-background (`$D01F`)
-    /// collisions from this cycle's sprite coverage, and raise the collision
-    /// IRQs on the first hit. Runs every cycle — including the border and
-    /// retrace — because the draw stage shifts sprite pixels out everywhere,
-    /// and hardware detects collisions wherever that happens, not only inside
-    /// the visible window. `gfx_fg_mask` is zero off the display window, so
-    /// only sprite-sprite collisions register there.
+    /// collisions from the cell just drawn, and raise the collision IRQs on
+    /// the first hit. Runs every cycle — including the border and retrace —
+    /// because the draw stage shifts sprite pixels out everywhere, and a
+    /// collision happens wherever two sequencers output a set pixel, "also
+    /// somewhere outside of the visible screen area" (Bauer, "The MOS
+    /// 6567/6569 video controller (VIC-II) and its application in the
+    /// Commodore 64", section 3.8.2). The main border hides a collision but
+    /// does not prevent it. Only the vertical border does, by turning the
+    /// graphics off (section 3.9), so `gfx_fg_mask` is zero there.
+    ///
+    /// A collision therefore reaches the registers with the dot that caused
+    /// it: two cycles after that cell's g-access, in time for the CPU access
+    /// of the same tick. The testbench's `sprite-sprite-collision-cycle` and
+    /// `sprite-gfx-collision-cycle`, whose expected results are from a C64
+    /// and a C64C, fix that cycle.
     fn accumulate_sprite_collisions(&mut self) {
         let fg_mask = self.gfx_fg_mask;
         let covered = if self.sprite_cycle_cov == [0; 8] {
@@ -1836,26 +1819,45 @@ impl Vic {
         }
     }
 
-    /// Draw stage (VICE `vicii-draw-cycle.c` `draw_sprites8`): produce this
-    /// cycle's 8 raw sprite pixels into `sprite_cycle_px`, interleaving the
-    /// per-pixel DMA housekeeping — deactivate on the s-access (pixel 2), halt on
-    /// the p-access (pixel 3), latch pending + load data on the s-access
-    /// (pixel 4), un-halt on the s-access (pixel 7). Halted sprites freeze their
-    /// shift register (the sprite-fetch artifacts). Runs every cycle; the
-    /// foreground-priority composite happens in `render_pixels`.
+    /// The value register `reg` held before the CPU access that followed the
+    /// last tick.
+    fn before_last_access(&self, reg: u8) -> u8 {
+        match self.register_write {
+            Some(write) if write.register == reg => write.previous,
+            _ => self.regs[usize::from(reg)],
+        }
+    }
+
+    /// Draw stage: shift out the sprites of the cell leaving the colour
+    /// stage, two ticks after its g-access.
+    ///
+    /// The article gives no dot for a mid-line write. Bauer's section 3.8.1
+    /// (rule 6) only says that a sprite starts as the beam's X matches its
+    /// own. The dots here follow VICE x64sc 3.10's `draw_sprites8`
+    /// (`viciisc/vicii-draw-cycle.c`):
+    ///
+    /// * The comparator uses the X positions that stood at the end of the
+    ///   previous cell, so a write moves the sprite from the next cell on.
+    /// * `$D01B` and `$D01D` change at dot 6. `$D01C` changes at dot 6 on the
+    ///   HMOS-II chips and dot 7 on the NMOS ones.
+    /// * The previous cycle's sprite accesses act on this cell: the s-access
+    ///   stops the sprite at dot 2, loads its shift register at dot 4 and
+    ///   releases it at dot 7; the p-access halts it at dot 3. The display
+    ///   check arms the sprites at dot 4.
+    ///
+    /// Runs every cycle, on screen or not.
     fn run_sprite_draw_cycle(&mut self) {
-        let c = self.raster_cycle;
+        let c = self.cpu_access_cycle();
         let dma0 = self.sprite_paccess_cycle(c).map(|(i, _)| i);
         let dma2 = self.sprite_saccess_cycle(c);
-        let xpos_base = (i32::from(c) - i32::from(FIRST_VISIBLE_CYCLE)) * 8;
+        let check_display = c == self.timing.chk_disp;
+        // The chip counts the line's last cycle where the engine has 0.
+        let xpos = i32::from(self.phi1_xpos(if c == 0 { self.cycles_per_line } else { c }))
+            + i32::from(SPRITE_X_TO_FB);
 
-        self.sprite_sequencer
-            .set_x_positions(self.sprite_fb_x_array());
-        self.sprite_sequencer.set_mc_bits(self.regs[0x1C]);
-
-        if c != self.timing.chk_disp && self.sprite_sequencer.is_idle(xpos_base) {
-            // No sprite is shifting and none starts in this cycle, so only
-            // the DMA housekeeping below is left.
+        if !check_display && self.sprite_sequencer.is_idle(xpos) {
+            // No sprite is shifting and none starts in this cell, so only
+            // the housekeeping below is left.
             if let Some(i) = dma0 {
                 self.sprite_sequencer.set_halt(i);
             }
@@ -1864,18 +1866,39 @@ impl Vic {
                     .load_data(i, pack_sprite_data(self.chain_data[i]));
                 self.sprite_sequencer.clear_halt(i);
             }
+            self.latch_sprite_multicolour();
             self.sprite_cycle_px = [None; 8];
             self.sprite_cycle_cov = [0; 8];
-            return;
+        } else {
+            self.draw_sprite_dots(xpos, dma0, dma2, check_display);
         }
-        self.draw_sprite_dots(xpos_base, dma0, dma2);
+        self.sprite_sequencer
+            .set_x_positions(self.sprite_fb_x_array());
+    }
+
+    /// Latch `$D01C` by the chip family's rule.
+    fn latch_sprite_multicolour(&mut self) {
+        let bits = self.regs[0x1C];
+        if self.model.has_grey_dot() {
+            self.sprite_sequencer.set_mc_bits_hmos(bits);
+        } else {
+            self.sprite_sequencer.set_mc_bits_nmos(bits);
+        }
     }
 
     /// The draw stage's eight dots, with its housekeeping at the dot it
     /// belongs to.
-    fn draw_sprite_dots(&mut self, xpos_base: i32, dma0: Option<usize>, dma2: Option<usize>) {
-        let c = self.raster_cycle;
-        let expx = self.regs[0x1D];
+    fn draw_sprite_dots(
+        &mut self,
+        xpos: i32,
+        dma0: Option<usize>,
+        dma2: Option<usize>,
+        check_display: bool,
+    ) {
+        let mut priority = self.before_last_access(0x1B);
+        let mut expand = self.before_last_access(0x1D);
+        let mut sprites = [None; 8];
+        let mut sprite_behind = 0;
         for px in 0..8usize {
             match px {
                 2 => {
@@ -1889,7 +1912,7 @@ impl Vic {
                     }
                 }
                 4 => {
-                    if c == self.timing.chk_disp {
+                    if check_display {
                         self.sprite_sequencer.set_pending(self.chain.display_bits());
                     }
                     if let Some(i) = dma2 {
@@ -1897,18 +1920,38 @@ impl Vic {
                             .load_data(i, pack_sprite_data(self.chain_data[i]));
                     }
                 }
+                6 => {
+                    if self.model.has_grey_dot() {
+                        self.latch_sprite_multicolour();
+                    }
+                    priority = self.regs[0x1B];
+                    expand = self.regs[0x1D];
+                }
                 7 => {
+                    if !self.model.has_grey_dot() {
+                        self.latch_sprite_multicolour();
+                    }
                     if let Some(i) = dma2 {
                         self.sprite_sequencer.clear_halt(i);
                     }
                 }
                 _ => {}
             }
-            let drawn = self
-                .sprite_sequencer
-                .draw_pixel(xpos_base + px as i32, expx);
+            let drawn = self.sprite_sequencer.draw_pixel(xpos + px as i32, expand);
             self.sprite_cycle_px[px] = drawn.winner;
             self.sprite_cycle_cov[px] = drawn.coverage;
+            if let Some(pixel) = drawn.winner {
+                sprites[px] = Some(match pixel.selector {
+                    1 => 0x25,
+                    3 => 0x26,
+                    _ => 0x27 + pixel.sprite,
+                });
+                sprite_behind |= ((priority >> pixel.sprite) & 1) << px;
+            }
+        }
+        if let Some(cell) = &mut self.colour_stage[0] {
+            cell.sprites = sprites;
+            cell.sprite_behind = sprite_behind;
         }
     }
 
@@ -2154,14 +2197,14 @@ impl Vic {
             self.regs[r] = value;
         }
 
-        if (0x20..=0x2E).contains(&r) {
+        if matches!(r, 0x1B | 0x1D | 0x20..=0x2E) {
             // Two writes between ticks (a debugger poke after the CPU's
-            // access) keep the value the colour stage still holds.
-            let previous = match self.colour_write {
+            // access) keep the value the chip still holds.
+            let previous = match self.register_write {
                 Some(write) if usize::from(write.register) == r => write.previous,
                 _ => old,
             };
-            self.colour_write = Some(ColourRegisterWrite {
+            self.register_write = Some(RegisterWrite {
                 register: r as u8,
                 previous,
             });
@@ -3121,17 +3164,16 @@ mod tests {
         assert_ne!(collision & 0x01, 0x00);
     }
 
-    /// Sprites overlapping in the deep horizontal border still collide.
-    /// A sprite at X = 392 draws at framebuffer X 416 — cycle 62, which
-    /// `render_pixels` treats as off-window (`LAST_VISIBLE_CYCLE = 62`).
-    /// The draw stage shifts the pixels out there regardless, so the
-    /// sprite-sprite collision must still register in `$D01E`. Hardware
-    /// detects collisions wherever sprite data is shifted, not only on-screen.
+    /// The main border flip-flop covers the graphics and the sprites but
+    /// leaves both sequencers running, so they still collide beneath it
+    /// (Bauer, sections 3.8.2 and 3.9). The vertical border flip-flop turns
+    /// the graphics off, and nothing collides with them.
     #[test]
-    fn graphics_under_the_side_border_do_not_collide() {
+    fn only_the_vertical_border_stops_graphics_colliding() {
         // Seven solid sprite dots over solid text at the display's left edge.
-        // 38 columns put the border over them; 40 columns do not.
-        for (d016, collides) in [(0x08, 1), (0x00, 0)] {
+        // 38 columns put the side border over them; 40 columns do not. The
+        // sprite at line 30 is above the display.
+        for (d016, y, collides) in [(0x08, 60, 1), (0x00, 60, 1), (0x08, 25, 0)] {
             let mut memory = TestMemory::new(&[0xFF; 4096]);
             let mut vic = Vic::new(VicModel::Pal6569);
             for (register, value) in [
@@ -3140,7 +3182,7 @@ mod tests {
                 (0x16, d016),
                 (0x18, 0x14),
                 (0x00, 24),
-                (0x01, 60),
+                (0x01, y),
             ] {
                 vic.write(register, value);
             }
@@ -3149,10 +3191,16 @@ mod tests {
                 memory.ram_write(0x2000 + row * 3, 0xFE);
             }
             advance_to(&mut vic, &memory, 100, 0);
-            assert_eq!(vic.read(0x1F), collides, "$D016 = {d016:#04x}");
+            assert_eq!(vic.read(0x1F), collides, "$D016 = {d016:#04x}, Y = {y}");
         }
     }
 
+    /// Sprites overlapping in the deep horizontal border still collide.
+    /// A sprite at X = 392 draws at framebuffer X 416 — cycle 62, which
+    /// `render_pixels` treats as off-window (`LAST_VISIBLE_CYCLE = 62`).
+    /// The draw stage shifts the pixels out there regardless, so the
+    /// sprite-sprite collision must still register in `$D01E`. Hardware
+    /// detects collisions wherever sprite data is shifted, not only on-screen.
     #[test]
     fn sprite_sprite_collision_registers_in_the_border() {
         let (mut vic, mut memory) = make_vic_and_memory();
@@ -3177,6 +3225,275 @@ mod tests {
             0x03,
             "sprites colliding in the border should still set $D01E",
         );
+    }
+
+    /// The models whose sprite stage differs: each line length, and the NMOS
+    /// and HMOS-II rules for `$D01C`.
+    const SPRITE_MODELS: [VicModel; 7] = [
+        VicModel::Pal6569,
+        VicModel::Ntsc6567,
+        VicModel::Ntsc6567R56A,
+        VicModel::Pal8565,
+        VicModel::Ntsc8562,
+        VicModel::Pal8566,
+        VicModel::Ntsc8564,
+    ];
+
+    /// The engine cycle after which the tests below write a register, and the
+    /// sprite X coordinate of the first dot of the cell being drawn when the
+    /// write is first seen. That cell's g-access was one cycle earlier.
+    const WRITE_CYCLE: u8 = 30;
+    const WRITE_CELL_X: u16 = 8 * (WRITE_CYCLE as u16 - 1) - 104;
+
+    /// One line of sprite 0, all rows `data`, over solid text, with `writes`
+    /// made in the CPU access of `WRITE_CYCLE`. Returns the colour index of
+    /// each dot from `WRITE_CELL_X` on: 1 the sprite's, 5 and 7 `$D025` and
+    /// `$D026`, 3 the text and 6 the background.
+    fn sprite_line(
+        model: VicModel,
+        glyph: u8,
+        data: [u8; 3],
+        setup: &[(u8, u8)],
+        writes: &[(u8, u8)],
+    ) -> Vec<u32> {
+        let mut memory = TestMemory::with_colour(&[glyph; 4096], vec![3; 1024]);
+        memory.ram_write(0x07F8, 0x80);
+        for row in 0..21 {
+            for (byte, value) in data.into_iter().enumerate() {
+                memory.ram_write(0x2000 + row * 3 + byte as u16, value);
+            }
+        }
+        let mut vic = Vic::new(model);
+        for &(register, value) in [
+            (0x11, 0x1B),
+            (0x16, 0x08),
+            (0x18, 0x14),
+            (0x21, 6),
+            (0x25, 5),
+            (0x26, 7),
+            (0x27, 1),
+            (0x15, 0x01),
+            (0x01, 100),
+            (0x00, WRITE_CELL_X as u8),
+        ]
+        .iter()
+        .chain(setup)
+        {
+            vic.write(register, value);
+        }
+        advance_until(&mut vic, &memory, 105, WRITE_CYCLE);
+        tick_vic(&mut vic, &memory);
+        for &(register, value) in writes {
+            vic.write(register, value);
+        }
+        advance_until(&mut vic, &memory, 106, 0);
+        let row = 105 * FB_WIDTH as usize + usize::from(WRITE_CELL_X) + 24;
+        settled(&vic).framebuffer()[row..row + 64]
+            .iter()
+            .map(|dot| PALETTE.iter().position(|c| c == dot).expect("palette") as u32)
+            .collect()
+    }
+
+    /// The first run of `colour` in `line`, as its start and length.
+    fn run_of(line: &[u32], colour: u32) -> (usize, usize) {
+        let start = line.iter().position(|&dot| dot == colour);
+        let start = start.unwrap_or(line.len());
+        let length = line[start..].iter().take_while(|&&dot| dot == colour);
+        (start, length.count())
+    }
+
+    #[test]
+    fn a_mid_line_x_write_moves_the_sprite_from_the_next_cell() {
+        let x = WRITE_CELL_X as u8;
+        for model in SPRITE_MODELS {
+            // The old position holds to the end of the cell being drawn.
+            for (old, new, start) in [
+                (x + 7, x + 24, 7),
+                (x + 8, x + 24, 24),
+                (x + 24, x + 7, 64),
+                (x + 24, x + 8, 8),
+            ] {
+                let line = sprite_line(model, 0, [0xFF; 3], &[(0, old)], &[(0, new)]);
+                let length = if start == 64 { 0 } else { 24 };
+                assert_eq!(run_of(&line, 1), (start, length), "{model:?} {old}->{new}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mid_line_x_expand_write_takes_effect_at_dot_6() {
+        for model in SPRITE_MODELS {
+            // Six single dots, then eighteen double ones, and the reverse:
+            // three double, then twenty-one single.
+            for (before, after, length) in [(0, 1, 6 + 18 * 2), (1, 0, 3 * 2 + 21)] {
+                let line = sprite_line(model, 0, [0xFF; 3], &[(0x1D, before)], &[(0x1D, after)]);
+                assert_eq!(run_of(&line, 1), (0, length), "{model:?} {before}->{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mid_line_priority_write_takes_effect_at_dot_6() {
+        for model in SPRITE_MODELS {
+            let line = sprite_line(model, 0xFF, [0xFF; 3], &[], &[(0x1B, 1)]);
+            assert_eq!(run_of(&line, 1), (0, 6), "{model:?} to behind");
+            let line = sprite_line(model, 0xFF, [0xFF; 3], &[(0x1B, 1)], &[(0x1B, 0)]);
+            assert_eq!(run_of(&line, 1), (6, 18), "{model:?} to the front");
+        }
+    }
+
+    #[test]
+    fn a_mid_line_multicolour_write_follows_the_chip_family() {
+        for model in SPRITE_MODELS {
+            // Bits %01 all along: `$D025` in multicolour, every other dot in
+            // the sprite's colour in hires. HMOS-II reads a bit pair at dot 6.
+            // NMOS changes at dot 7, and clearing the pair flip-flop there
+            // puts off the first pair to dot 8.
+            let line = sprite_line(model, 0, [0x55; 3], &[], &[(0x1C, 1)]);
+            let start = if model.has_grey_dot() { 6 } else { 8 };
+            assert_eq!(run_of(&line, 5), (start, 24 - start), "{model:?} on");
+
+            // The other way, the last pair is dots 4-5 on HMOS-II, and dot 6
+            // of the next pair still shows on NMOS.
+            let line = sprite_line(model, 0, [0x55; 3], &[(0x1C, 1)], &[(0x1C, 0)]);
+            let length = if model.has_grey_dot() { 6 } else { 7 };
+            assert_eq!(run_of(&line, 5), (0, length), "{model:?} off");
+
+            // Expanded, the HMOS-II rule depends on the expansion flip-flop,
+            // which is set at dot 6 of a sprite that starts at dot 0 and
+            // clear at dot 6 of one that starts at dot 1. The first keeps its
+            // pair flip-flop and reads the pair at bit 3. The second toggles
+            // it, as every change does on NMOS, and skips a bit.
+            let x = WRITE_CELL_X as u8;
+            for (x, data, start) in [
+                (x, 0xAA, if model.has_grey_dot() { 6 } else { 10 }),
+                (x + 1, 0x55, 9),
+            ] {
+                let setup = [(0x1D, 1), (0x00, x)];
+                let line = sprite_line(model, 0, [data; 3], &setup, &[(0x1C, 1)]);
+                assert_eq!(run_of(&line, 5).0, start, "{model:?} expanded, X = {x}");
+            }
+        }
+    }
+
+    /// PAL's X counter runs to 503 and wraps, so the 24 dots left of X = 0
+    /// are 480 to 503.
+    #[test]
+    fn a_sprite_near_the_top_of_the_x_range_shows_in_the_left_border() {
+        for (model, x, start) in [
+            (VicModel::Pal6569, 0xE8, 8),
+            (VicModel::Pal8565, 0xE8, 8),
+            (VicModel::Ntsc6567, 0xF0, 8),
+            (VicModel::Ntsc6567R56A, 0xF0, 8),
+        ] {
+            let mut memory = TestMemory::new(&[0; 4096]);
+            memory.ram_write(0x07F8, 0x80);
+            for address in 0x2000..0x203F {
+                memory.ram_write(address, 0xFF);
+            }
+            let mut vic = Vic::new(model);
+            // DEN off: no display, so no border. Open it by hand below.
+            for (register, value) in [
+                (0x18, 0x14),
+                (0x15, 1),
+                (0x01, 100),
+                (0x00, x),
+                (0x10, 1),
+                (0x27, 1),
+            ] {
+                vic.write(register, value);
+            }
+            advance_until(&mut vic, &memory, 105, 5);
+            vic.display_border = false;
+            vic.display_border_history = [false; 2];
+            advance_until(&mut vic, &memory, 105, 50);
+            let row = 105 * FB_WIDTH as usize;
+            let dots: Vec<usize> = (0..FB_WIDTH as usize)
+                .filter(|dot| settled(&vic).framebuffer()[row + dot] == PALETTE[1])
+                .collect();
+            assert_eq!(dots, (start..start + 24).collect::<Vec<_>>(), "{model:?}");
+        }
+    }
+
+    /// A collision reaches `$D01E` and `$D01F` two cycles after the g-access
+    /// of the cell it happens in, for the CPU access of that cycle.
+    #[test]
+    fn a_collision_registers_with_the_dot_that_caused_it() {
+        for model in SPRITE_MODELS {
+            for (enable, collision) in [(0x03, 0x1E), (0x01, 0x1F)] {
+                let mut memory = TestMemory::new(&[0xFF; 4096]);
+                for pointer in [0x07F8, 0x07F9] {
+                    memory.ram_write(pointer, 0x80);
+                }
+                for row in 0..21 {
+                    memory.ram_write(0x2000 + row * 3, 0x80);
+                }
+                let mut vic = Vic::new(model);
+                let x = WRITE_CELL_X as u8;
+                for (register, value) in [
+                    (0x11, 0x1B),
+                    (0x16, 0x08),
+                    (0x18, 0x14),
+                    (0x15, enable),
+                    (0x00, x),
+                    (0x01, 100),
+                    (0x02, x),
+                    (0x03, 100),
+                ] {
+                    vic.write(register, value);
+                }
+                advance_until(&mut vic, &memory, 105, 0);
+                vic.read(collision);
+                // The sprites are in the cell of cycle `WRITE_CYCLE` - 1.
+                advance_until(&mut vic, &memory, 105, WRITE_CYCLE);
+                tick_vic(&mut vic, &memory);
+                assert_eq!(vic.peek(collision), 0, "{model:?} a cycle early");
+                tick_vic(&mut vic, &memory);
+                assert_eq!(vic.peek(collision), enable, "{model:?}");
+            }
+        }
+    }
+
+    /// The last cell of a PAL frame is still in the colour stage when the
+    /// machine takes the picture. Its sprites are drawn then, and again by
+    /// the next tick, which carries them on.
+    #[test]
+    fn taking_the_frame_draws_the_last_cells_sprites_once() {
+        let mut memory = TestMemory::new(&[0; 4096]);
+        memory.ram_write(0x07F8, 0x80);
+        for address in 0x2000..0x203F {
+            memory.ram_write(address, 0xFF);
+        }
+        let mut vic = Vic::new(VicModel::Pal6569);
+        // The raster compare sees line 300 as 44. X = 376 starts in the last
+        // two cells of the line.
+        for (register, value) in [
+            (0x18, 0x14),
+            (0x15, 1),
+            (0x01, 44),
+            (0x00, 0x78),
+            (0x10, 1),
+            (0x27, 1),
+        ] {
+            vic.write(register, value);
+        }
+        advance_until(&mut vic, &memory, 311, 5);
+        vic.display_border = false;
+        vic.display_border_history = [false; 2];
+        while !vic.frame_complete {
+            vic.display_border = false;
+            vic.display_border_history = [false; 2];
+            tick_vic(&mut vic, &memory);
+        }
+        let mut taken = vic.clone();
+        assert!(taken.take_frame_complete());
+        assert_eq!(
+            format!("{:?}", taken.sprite_sequencer),
+            format!("{:?}", vic.sprite_sequencer)
+        );
+        let last = 312 * FB_WIDTH as usize;
+        let dots = taken.framebuffer()[last - 16..last].iter();
+        assert_eq!(dots.filter(|&&dot| dot == PALETTE[1]).count(), 16);
     }
 
     #[test]
@@ -5388,8 +5705,9 @@ mod tests {
             }
             tick_vic(&mut vic, &memory);
 
-            let c = vic.raster_cycle;
-            let xpos = (i32::from(c) - i32::from(FIRST_VISIBLE_CYCLE)) * 8;
+            // The next draw follows the cycle just run.
+            let c = vic.raster_cycle.checked_sub(1).unwrap_or(62);
+            let xpos = i32::from(vic.phi1_xpos(if c == 0 { 63 } else { c })) + 24;
             idle += u32::from(vic.sprite_sequencer.is_idle(xpos));
             let before = vic.sprite_sequencer.clone();
             let dots = (vic.sprite_cycle_px, vic.sprite_cycle_cov);
@@ -5399,14 +5717,14 @@ mod tests {
                 vic.sprite_sequencer, vic.sprite_cycle_px, vic.sprite_cycle_cov
             );
             vic.sprite_sequencer = before.clone();
-            vic.sprite_sequencer
-                .set_x_positions(vic.sprite_fb_x_array());
-            vic.sprite_sequencer.set_mc_bits(vic.regs[0x1C]);
             vic.draw_sprite_dots(
                 xpos,
                 vic.sprite_paccess_cycle(c).map(|(sprite, _)| sprite),
                 vic.sprite_saccess_cycle(c),
+                c == vic.timing.chk_disp,
             );
+            vic.sprite_sequencer
+                .set_x_positions(vic.sprite_fb_x_array());
             let full = format!(
                 "{:?} {:?} {:?}",
                 vic.sprite_sequencer, vic.sprite_cycle_px, vic.sprite_cycle_cov
